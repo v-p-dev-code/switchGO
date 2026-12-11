@@ -74,6 +74,20 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @State private var helpPresent = false
     
     @State private var customSortViewPresent = false
+    @State private var showGuestApps = false
+
+    // Keep the upstream Apps tab and delegate lifecycle, but present accounts first.
+    private var switchGOApps: [LCAppModel] {
+        sortedApps.filter { app in
+            !app.uiIsHidden && !app.uiIsLocked && !app.appInfo.isLocked && !app.appInfo.isHidden &&
+            (app.bundleIdentifier.localizedCaseInsensitiveContains("pokemongo") ||
+             app.displayName.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .localizedCaseInsensitiveContains("pokemon go"))
+        }
+    }
+    private var showingAccounts: Bool {
+        !showGuestApps && !switchGOApps.isEmpty
+    }
     
     @EnvironmentObject private var sharedModel : SharedModel
     @EnvironmentObject private var sharedAppSortManager : LCAppSortManager
@@ -131,94 +145,129 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 })
                 .hidden()
                 
-                LazyVStack {
-                    ForEach(filteredApps, id: \.self) { app in
-                        LCAppBanner(appModel: app, delegate: self)
-                        if !app.uiIsHidden && !app.uiIsLocked &&
-                            (app.bundleIdentifier.localizedCaseInsensitiveContains("pokemongo") ||
-                             app.displayName.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).localizedCaseInsensitiveContains("pokemon go")) {
-                            NavigationLink {
-                                GOSwitchProfilesView(model: app)
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(showingAccounts ? "YOUR PROFILES" : "APP LIBRARY")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .tracking(1.4)
+                            Text(showingAccounts ? "Choose an account" : "Manage guest apps")
+                                .font(.title2.weight(.bold))
+                        }
+                        Spacer()
+                        if !switchGOApps.isEmpty {
+                            Button {
+                                showGuestApps.toggle()
                             } label: {
-                                HStack {
-                                    Image(systemName: "person.2.fill")
-                                    Text("GO Switch")
-                                        .fontWeight(.semibold)
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption)
-                                }
-                                .padding(12)
-                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                                Label(showingAccounts ? "Guest apps" : "Accounts",
+                                      systemImage: showingAccounts ? "square.stack" : "person.2")
+                                    .font(.subheadline.weight(.semibold))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.bordered)
                         }
                     }
-                    .transition(.scale)
+                    if showingAccounts {
+                        ForEach(switchGOApps, id: \.self) { app in
+                            GOSwitchProfilesView(model: app)
+                        }
+                    } else {
+                        if switchGOApps.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label("Welcome to switchGO", systemImage: "arrow.left.arrow.right")
+                                    .font(.headline)
+                                Text("Import your game using the plus button. Your unlocked profiles will appear here automatically.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+                        }
+                        HStack(spacing: 10) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(.secondary)
+                            TextField("Search guest apps", text: $searchContext.query)
+                        }
+                        .padding(12)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                    }
                 }
-                .padding()
-                .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredApps)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
 
-                VStack {
-                    if LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding") {
-                        if sharedModel.isHiddenAppUnlocked {
+                if !showingAccounts {
+                    LazyVStack {
+                        ForEach(filteredApps, id: \.self) { app in
+                            LCAppBanner(appModel: app, delegate: self)
+                        }
+                        .transition(.scale)
+                    }
+                    .padding()
+                    .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredApps)
+    
+                    VStack {
+                        if LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding") {
+                            if sharedModel.isHiddenAppUnlocked {
+                                LazyVStack {
+                                    HStack {
+                                        Text("lc.appList.hiddenApps".loc)
+                                            .font(.system(.title2).bold())
+                                        Spacer()
+                                    }
+                                    
+                                    ForEach(filteredHiddenApps, id: \.self) { app in
+                                        LCAppBanner(appModel: app, delegate: self)
+                                    }
+                                    .transition(.scale)
+                                    
+                                }
+                                .padding()
+                                .transition(.opacity)
+                                .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredHiddenApps)
+                                
+                                if sharedModel.hiddenApps.count == 0 {
+                                    Text("lc.appList.hideAppTip".loc)
+                                        .foregroundStyle(.gray)
+                                }
+                            }
+                        } else if sharedModel.hiddenApps.count > 0 {
                             LazyVStack {
                                 HStack {
                                     Text("lc.appList.hiddenApps".loc)
                                         .font(.system(.title2).bold())
                                     Spacer()
                                 }
-                                
                                 ForEach(filteredHiddenApps, id: \.self) { app in
-                                    LCAppBanner(appModel: app, delegate: self)
+                                    if sharedModel.isHiddenAppUnlocked {
+                                        LCAppBanner(appModel: app, delegate: self)
+                                    } else {
+                                        LCAppSkeletonBanner()
+                                    }
                                 }
-                                .transition(.scale)
-                                
+                                .animation(.easeInOut, value: sharedModel.isHiddenAppUnlocked)
+                                .onTapGesture {
+                                    Task { await authenticateUser() }
+                                }
                             }
                             .padding()
-                            .transition(.opacity)
                             .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredHiddenApps)
-                            
-                            if sharedModel.hiddenApps.count == 0 {
-                                Text("lc.appList.hideAppTip".loc)
-                                    .foregroundStyle(.gray)
-                            }
                         }
-                    } else if sharedModel.hiddenApps.count > 0 {
-                        LazyVStack {
-                            HStack {
-                                Text("lc.appList.hiddenApps".loc)
-                                    .font(.system(.title2).bold())
-                                Spacer()
-                            }
-                            ForEach(filteredHiddenApps, id: \.self) { app in
-                                if sharedModel.isHiddenAppUnlocked {
-                                    LCAppBanner(appModel: app, delegate: self)
-                                } else {
-                                    LCAppSkeletonBanner()
-                                }
-                            }
-                            .animation(.easeInOut, value: sharedModel.isHiddenAppUnlocked)
-                            .onTapGesture {
+    
+                        let appCount = sharedModel.isHiddenAppUnlocked ? filteredApps.count + filteredHiddenApps.count : filteredApps.count
+                        Text(appCount > 0 || searchContext.debouncedQuery != "" ? "lc.appList.appCounter %lld".localizeWithFormat(appCount) : (sharedModel.multiLCStatus == 2 ? "lc.appList.convertToSharedToShowInLC2".loc : "lc.appList.installTip".loc))
+                            .padding(.horizontal)
+                            .foregroundStyle(.gray)
+                            .animation(searchContext.isTyping ? nil : .easeInOut, value: appCount)
+                            .onTapGesture(count: 3) {
                                 Task { await authenticateUser() }
                             }
-                        }
-                        .padding()
-                        .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredHiddenApps)
+                    }.animation(searchContext.isTyping ? nil : .easeInOut, value: LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding"))
+    
+                    if sharedModel.multiLCStatus == 2 {
+                        Text("lc.appList.manageInPrimaryTip".loc).foregroundStyle(.gray).padding()
                     }
-
-                    let appCount = sharedModel.isHiddenAppUnlocked ? filteredApps.count + filteredHiddenApps.count : filteredApps.count
-                    Text(appCount > 0 || searchContext.debouncedQuery != "" ? "lc.appList.appCounter %lld".localizeWithFormat(appCount) : (sharedModel.multiLCStatus == 2 ? "lc.appList.convertToSharedToShowInLC2".loc : "lc.appList.installTip".loc))
-                        .padding(.horizontal)
-                        .foregroundStyle(.gray)
-                        .animation(searchContext.isTyping ? nil : .easeInOut, value: appCount)
-                        .onTapGesture(count: 3) {
-                            Task { await authenticateUser() }
-                        }
-                }.animation(searchContext.isTyping ? nil : .easeInOut, value: LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding"))
-
-                if sharedModel.multiLCStatus == 2 {
-                    Text("lc.appList.manageInPrimaryTip".loc).foregroundStyle(.gray).padding()
+    
                 }
 
             }
@@ -230,7 +279,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 }
             }
             
-            .navigationTitle("lc.appList.myApps".loc)
+            .navigationTitle("switchGO")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if sharedModel.multiLCStatus != 2 {
@@ -450,7 +499,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 Task { await installFromUrl(urlStr: installUrl.absoluteString) }
             }
         }
-        .searchable(text: $searchContext.query)
+        // Account and guest app searches are separate, inline fields.
 
     }
     
@@ -1274,70 +1323,180 @@ private struct GOSwitchProfilesView: View {
 
     private var canCreate: Bool {
         !model.uiIsLocked && !model.uiIsHidden &&
+        !model.appInfo.isLocked && !model.appInfo.isHidden &&
         !model.isAppRunning && !model.isSigningInProgress &&
         sharedModel.multiLCStatus != 2 &&
         model.uiContainers.count < SharedModel.keychainAccessGroupCount
     }
 
+    private let mint = Color(red: 0.36, green: 0.93, blue: 0.73)
+
     var body: some View {
-        Form {
-            Section {
-                TextField("Search accounts", text: $query)
-                Text("\(model.uiContainers.count) saved profiles")
-                    .font(.footnote)
+        VStack(alignment: .leading, spacing: 16) {
+            if model.uiIsLocked || model.uiIsHidden || model.appInfo.isLocked || model.appInfo.isHidden {
+                Label("This guest is locked. Manage it in Guest apps.", systemImage: "lock.fill")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
-            }
-            Section("Accounts") {
+            } else {
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("SWITCHGO")
+                            .font(.caption.weight(.bold))
+                            .tracking(2)
+                            .foregroundStyle(mint)
+                        Text("\(model.uiContainers.count)")
+                            .font(.system(size: 46, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                        Text(model.uiContainers.count == 1 ? "Saved profile" : "Saved profiles")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.75))
+                        Text(model.displayName)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.65))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 42, weight: .semibold))
+                        .foregroundStyle(mint)
+                        .frame(width: 78, height: 78)
+                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(.white)
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    LinearGradient(colors: [
+                        Color(red: 0.05, green: 0.13, blue: 0.17),
+                        Color(red: 0.05, green: 0.26, blue: 0.23)
+                    ], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 24)
+                )
+
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Search accounts", text: $query)
+                        .autocorrectionDisabled(true)
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear account search")
+                    }
+                }
+                .padding(13)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+
+                HStack {
+                    Text("Accounts")
+                        .font(.headline)
+                    Spacer()
+                    if !creating {
+                        Button {
+                            creating = true
+                        } label: {
+                            Label("Add account", systemImage: "plus.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!canCreate || launching)
+                    }
+                }
+
+                if creating {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("New account")
+                            .font(.headline)
+                        TextField("Account nickname", text: $newName)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { createProfile() }
+                        HStack {
+                            Button("Cancel") {
+                                newName = ""
+                                creating = false
+                            }
+                            .buttonStyle(.bordered)
+                            Spacer()
+                            Button("Create profile") {
+                                createProfile()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canCreate || launching || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        Text("Sign in normally the first time you open a new profile.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(16)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                }
+
                 if visibleProfiles.isEmpty {
-                    Text(model.uiContainers.isEmpty ? "No profiles yet." : "No matching profiles.")
+                    Text(model.uiContainers.isEmpty ? "Create your first account profile." : "No matching accounts.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(24)
+                }
+                LazyVStack(spacing: 8) {
+                    ForEach(visibleProfiles, id: \.folderName) { container in
+                        Button {
+                            Task { await launch(container) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "person.crop.circle.fill")
+                                    .font(.system(size: 30))
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 44, height: 44)
+                                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(container.name)
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(model.uiSelectedContainer?.folderName == container.folderName ? "Selected profile" : "Saved profile")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Label("Launch", systemImage: "play.fill")
+                                    .font(.caption.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 9)
+                                    .foregroundStyle(Color.accentColor)
+                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Launch \(container.name)")
+                        .disabled(launching || model.isAppRunning || model.isSigningInProgress ||
+                                  model.uiIsLocked || model.uiIsHidden ||
+                                  model.appInfo.isLocked || model.appInfo.isHidden ||
+                                  (container.storageBookMark != nil && container.resolvedContainerURL == nil))
+                    }
+                }
+                if model.uiContainers.count >= SharedModel.keychainAccessGroupCount {
+                    Label("Profile capacity reached.", systemImage: "info.circle")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                ForEach(visibleProfiles, id: \.folderName) { container in
-                    Button {
-                        Task { await launch(container) }
-                    } label: {
-                        HStack {
-                            Image(systemName: "person.crop.circle")
-                                .font(.title2)
-                            Text(container.name)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Image(systemName: "play.fill")
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    .disabled(launching || model.isAppRunning || model.isSigningInProgress ||
-                              model.uiIsLocked || model.uiIsHidden ||
-                              (container.storageBookMark != nil && container.resolvedContainerURL == nil))
-                }
-            }
-            Section {
-                if creating {
-                    TextField("Account nickname", text: $newName)
-                        .onSubmit { createProfile() }
-                    Button("Create profile") {
-                        createProfile()
-                    }
-                    .disabled(!canCreate || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button("Cancel", role: .cancel) {
-                        newName = ""
-                        creating = false
-                    }
-                } else {
-                    Button {
-                        creating = true
-                    } label: {
-                        Label("Add account", systemImage: "plus.circle")
-                    }
-                    .disabled(!canCreate || launching)
-                }
-            } footer: {
-                Text("Create a profile, then tap it to sign in normally. Later, tap the same profile to reopen its saved session. Session availability is managed by the game.")
+                Text("Profiles retain their own application data. The game controls when a new sign-in is required.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 16)
             }
         }
-        .navigationTitle("GO Switch")
-        .navigationBarTitleDisplayMode(.inline)
-        .alert("GO Switch", isPresented: $showError) {
+        .alert("switchGO", isPresented: $showError) {
             Button("OK", role: .cancel) { }
         } message: {
             Text(errorMessage)
@@ -1399,7 +1558,9 @@ private struct GOSwitchProfilesView: View {
     private func launch(_ container: LCContainer) async {
         guard !launching, !model.isAppRunning, !model.isSigningInProgress,
               !model.uiIsLocked, !model.uiIsHidden,
-              model.uiContainers.contains(where: { $0.folderName == container.folderName }) else { return }
+              !model.appInfo.isLocked, !model.appInfo.isHidden,
+              model.uiContainers.contains(where: { $0.folderName == container.folderName }),
+              container.storageBookMark == nil || container.resolvedContainerURL != nil else { return }
         launching = true
         defer { launching = false }
         do {
