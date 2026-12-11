@@ -8,6 +8,7 @@
 import Combine
 import SwiftUI
 import UniformTypeIdentifiers
+import LocalAuthentication
 
 class SearchContext: ObservableObject {
     @Published var query: String = ""
@@ -1312,227 +1313,778 @@ extension View {
 
 // GO Switch: a profile screen integrated into the LiveContainer host.
 // All guest authentication continues through the guest application's normal UI.
+private struct GOSwitchRecord: Codable, Equatable {
+    var nickname = ""
+    var folder = ""
+    var provider = "Unknown"
+    var team = "Unspecified"
+    var trainerLevel = ""
+    var notes = ""
+    var symbol = "person.crop.circle.fill"
+    var favorite = false
+    var lastLaunch: Date?
+
+    static let providers = ["Unknown", "PTC", "Google", "Apple", "Facebook", "Other"]
+    static let teams = ["Unspecified", "Mystic", "Valor", "Instinct", "No team"]
+    static let symbols = ["person.crop.circle.fill", "star.fill", "bolt.fill", "flame.fill",
+                          "snowflake", "leaf.fill", "moon.stars.fill", "shield.fill", "sparkles"]
+    func cleaned() -> GOSwitchRecord {
+        var item = self
+        item.nickname = String(nickname.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        item.folder = String(folder.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+        item.notes = String(notes.prefix(2000))
+        item.trainerLevel = String(trainerLevel.filter { $0.isASCII && $0.isNumber }.prefix(3))
+        if !Self.providers.contains(provider) { item.provider = "Unknown" }
+        if !Self.teams.contains(team) { item.team = "Unspecified" }
+        if !Self.symbols.contains(symbol) { item.symbol = Self.symbols[0] }
+        return item
+    }
+}
+
+private struct GOSwitchBackup: Codable {
+    let schema: Int
+    let guest: String
+    let exportedAt: Date
+    let profiles: [String: GOSwitchRecord]
+}
+
+private struct GOSwitchDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data = Data()
+    init(data: Data = Data()) { self.data = data }
+    init(configuration: ReadConfiguration) throws {
+        guard let content = configuration.file.regularFileContents, content.count <= 2_000_000 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        data = content
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+private final class GOSwitchLibrary: ObservableObject {
+    @Published private(set) var records: [String: GOSwitchRecord] = [:]
+    let scope: String
+    private let storageKey: String
+
+    init(scope: String) {
+        self.scope = scope
+        storageKey = "switchGO.metadata.v1." + scope
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([String: GOSwitchRecord].self, from: data) {
+            records = decoded
+        }
+    }
+
+    func record(for id: String) -> GOSwitchRecord {
+        records[id] ?? GOSwitchRecord()
+    }
+
+    func save(_ record: GOSwitchRecord, id: String) {
+        var next = records
+        next[id] = record.cleaned()
+        persist(next)
+    }
+
+    func merge(_ imported: [String: GOSwitchRecord], allowed: Set<String>) -> Int {
+        var next = records
+        var count = 0
+        for (id, record) in imported where allowed.contains(id) {
+            next[id] = record.cleaned()
+            count += 1
+        }
+        persist(next)
+        return count
+    }
+
+    private func persist(_ next: [String: GOSwitchRecord]) {
+        guard let data = try? JSONEncoder().encode(next) else { return }
+        UserDefaults.standard.set(data, forKey: storageKey)
+        records = next
+    }
+}
+
+private enum GOSwitchFilter: String, CaseIterable {
+    case all = "All", favorites = "Favourites", recent = "Recent"
+}
+
+private enum GOSwitchTheme: String, CaseIterable {
+    case mint = "Mint", ocean = "Ocean", violet = "Violet", ember = "Ember"
+    var accent: Color {
+        switch self {
+        case .mint: return Color(red: 0.36, green: 0.93, blue: 0.73)
+        case .ocean: return Color(red: 0.40, green: 0.73, blue: 1.0)
+        case .violet: return Color(red: 0.77, green: 0.65, blue: 1.0)
+        case .ember: return Color(red: 1.0, green: 0.68, blue: 0.38)
+        }
+    }
+    var gradientEnd: Color {
+        switch self {
+        case .mint: return Color(red: 0.05, green: 0.26, blue: 0.23)
+        case .ocean: return Color(red: 0.07, green: 0.20, blue: 0.38)
+        case .violet: return Color(red: 0.23, green: 0.13, blue: 0.36)
+        case .ember: return Color(red: 0.34, green: 0.16, blue: 0.09)
+        }
+    }
+}
+
+private struct GOSwitchEditorTarget: Identifiable {
+    let id: String
+    let originalName: String
+    let record: GOSwitchRecord
+}
+
+private struct GOSwitchEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    let target: GOSwitchEditorTarget
+    let folders: [String]
+    let onSave: (GOSwitchRecord) -> Void
+    @State private var draft: GOSwitchRecord
+
+    init(target: GOSwitchEditorTarget, folders: [String], onSave: @escaping (GOSwitchRecord) -> Void) {
+        self.target = target
+        self.folders = folders
+        self.onSave = onSave
+        _draft = State(initialValue: target.record)
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section("Profile") {
+                    TextField("Nickname", text: $draft.nickname)
+                    Text("Original container: " + target.originalName)
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextField("Folder / category", text: $draft.folder)
+                    if !folders.isEmpty {
+                        Menu("Choose existing folder") {
+                            ForEach(folders, id: \.self) { folder in
+                                Button(folder) { draft.folder = folder }
+                            }
+                            Button("No folder") { draft.folder = "" }
+                        }
+                    }
+                    Toggle("Favourite", isOn: $draft.favorite)
+                    Picker("Profile icon", selection: $draft.symbol) {
+                        ForEach(GOSwitchRecord.symbols, id: \.self) { symbol in
+                            Image(systemName: symbol).tag(symbol)
+                        }
+                    }
+                }
+                Section {
+                    Picker("Login provider", selection: $draft.provider) {
+                        ForEach(GOSwitchRecord.providers, id: \.self) { Text($0).tag($0) }
+                    }
+                    TextField("Trainer level", text: $draft.trainerLevel)
+                        .keyboardType(.numberPad)
+                    Picker("Team", selection: $draft.team) {
+                        ForEach(GOSwitchRecord.teams, id: \.self) { Text($0).tag($0) }
+                    }
+                } header: {
+                    Text("Trainer information")
+                } footer: {
+                    Text("Manually maintained. These fields are not read from the game.")
+                }
+                Section {
+                    TextEditor(text: $draft.notes)
+                        .frame(minHeight: 110)
+                } header: {
+                    Text("Notes")
+                } footer: {
+                    Text("Do not enter passwords or recovery codes. Notes are included in metadata backups.")
+                }
+            }
+            .navigationTitle("Edit account")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(draft.cleaned())
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+}
+
+private struct GOSwitchAccountRow: View {
+    let name: String
+    let record: GOSwitchRecord
+    let selected: Bool
+    let accent: Color
+    let disabled: Bool
+    let onLaunch: () -> Void
+    let onFavorite: () -> Void
+    let onEdit: () -> Void
+
+    private var subtitle: String {
+        var parts: [String] = []
+        if !record.trainerLevel.isEmpty { parts.append("Lv. " + record.trainerLevel) }
+        if record.provider != "Unknown" { parts.append(record.provider) }
+        if !record.folder.isEmpty { parts.append(record.folder) }
+        if parts.isEmpty { parts.append(selected ? "Selected profile" : "Saved profile") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onEdit) {
+                Image(systemName: record.symbol)
+                    .font(.system(size: 26))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 42, height: 42)
+                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Edit " + name)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name).font(.body.weight(.semibold)).lineLimit(1)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Button(action: onFavorite) {
+                Image(systemName: record.favorite ? "star.fill" : "star")
+                    .foregroundStyle(record.favorite ? Color.orange : Color.secondary)
+                    .frame(minWidth: 34, minHeight: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(record.favorite ? "Remove favourite" : "Favourite")
+            Button(action: onLaunch) {
+                Image(systemName: "play.fill")
+                    .font(.body.weight(.semibold))
+                    .frame(minWidth: 42, minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(disabled)
+            .accessibilityLabel("Launch " + name)
+        }
+        .padding(12)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .contextMenu {
+            Button(action: onEdit) { Label("Edit account", systemImage: "pencil") }
+            Button(action: onFavorite) { Label(record.favorite ? "Remove favourite" : "Favourite", systemImage: "star") }
+        }
+    }
+}
+
+private struct GOSwitchStorageRow: Identifiable {
+    let id: String
+    let name: String
+    let bytes: Int64?
+}
+
 private struct GOSwitchProfilesView: View {
     @ObservedObject var model: LCAppModel
+    @StateObject private var library: GOSwitchLibrary
     @EnvironmentObject private var sharedModel: SharedModel
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("switchGO.managerLock.v1") private var lockEnabled = false
+    @AppStorage("switchGO.theme.v1") private var themeName = GOSwitchTheme.mint.rawValue
+    @State private var unlocked = false
+    @State private var authenticating = false
     @State private var query = ""
+    @State private var filter = GOSwitchFilter.all
+    @State private var folderFilter = ""
     @State private var newName = ""
     @State private var creating = false
     @State private var launching = false
     @State private var errorMessage = ""
     @State private var showError = false
+    @State private var editing: GOSwitchEditorTarget?
+    @State private var showTools = false
+    @State private var exporting = false
+    @State private var importing = false
+    @State private var exportDocument = GOSwitchDocument()
+    @State private var pendingBackup: GOSwitchBackup?
+    @State private var confirmRestore = false
+    @State private var storage: [GOSwitchStorageRow] = []
+    @State private var calculatingStorage = false
 
+    init(model: LCAppModel) {
+        _model = ObservedObject(wrappedValue: model)
+        let scope = (model.appInfo.relativeBundlePath ?? model.bundleIdentifier) + "|" + model.bundleIdentifier
+        _library = StateObject(wrappedValue: GOSwitchLibrary(scope: scope))
+    }
+
+    private var theme: GOSwitchTheme { GOSwitchTheme(rawValue: themeName) ?? .mint }
+    private var guestUnlocked: Bool {
+        !model.uiIsLocked && !model.uiIsHidden && !model.appInfo.isLocked && !model.appInfo.isHidden
+    }
+    private var managerAvailable: Bool { guestUnlocked && (!lockEnabled || unlocked) }
+    private func record(_ container: LCContainer) -> GOSwitchRecord {
+        library.record(for: container.folderName)
+    }
+    private func displayName(_ container: LCContainer) -> String {
+        let nickname = record(container).nickname
+        return nickname.isEmpty ? container.name : nickname
+    }
+    private var folders: [String] {
+        Array(Set(model.uiContainers.map { record($0).folder }.filter { !$0.isEmpty })).sorted()
+    }
+    private var favoritesCount: Int { model.uiContainers.filter { record($0).favorite }.count }
+    private var lastUsed: LCContainer? {
+        model.uiContainers.filter { record($0).lastLaunch != nil }.max {
+            (record($0).lastLaunch ?? .distantPast) < (record($1).lastLaunch ?? .distantPast)
+        }
+    }
     private var visibleProfiles: [LCContainer] {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return model.uiContainers.filter {
-            search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
+        let matching = model.uiContainers.filter { container in
+            let item = record(container)
+            if filter == .favorites && !item.favorite { return false }
+            if filter == .recent && item.lastLaunch == nil { return false }
+            if !folderFilter.isEmpty && folders.contains(folderFilter) && item.folder != folderFilter { return false }
+            return search.isEmpty || [displayName(container), container.name, item.folder, item.provider, item.team, item.notes]
+                .contains { $0.localizedCaseInsensitiveContains(search) }
+        }
+        return matching.sorted { a, b in
+            let x = record(a), y = record(b)
+            if filter == .recent {
+                if x.lastLaunch != y.lastLaunch { return (x.lastLaunch ?? .distantPast) > (y.lastLaunch ?? .distantPast) }
+            } else if x.favorite != y.favorite {
+                return x.favorite
+            }
+            let comparison = displayName(a).localizedStandardCompare(displayName(b))
+            return comparison == .orderedSame ? a.folderName < b.folderName : comparison == .orderedAscending
         }
     }
-
     private var canCreate: Bool {
-        !model.uiIsLocked && !model.uiIsHidden &&
-        !model.appInfo.isLocked && !model.appInfo.isHidden &&
-        !model.isAppRunning && !model.isSigningInProgress &&
-        sharedModel.multiLCStatus != 2 &&
-        model.uiContainers.count < SharedModel.keychainAccessGroupCount
+        managerAvailable && !model.isAppRunning && !model.isSigningInProgress &&
+        sharedModel.multiLCStatus != 2 && model.uiContainers.count < SharedModel.keychainAccessGroupCount
     }
-
-    private let mint = Color(red: 0.36, green: 0.93, blue: 0.73)
+    private func canLaunch(_ container: LCContainer) -> Bool {
+        managerAvailable && !launching && !model.isAppRunning && !model.isSigningInProgress &&
+        (container.storageBookMark == nil || container.resolvedContainerURL != nil)
+    }
 
     private var dashboard: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("SWITCHGO")
-                    .font(.caption.weight(.bold))
-                    .tracking(2)
-                    .foregroundStyle(mint)
-                Text("\(model.uiContainers.count)")
-                    .font(.system(size: 46, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                Text(model.uiContainers.count == 1 ? "Saved profile" : "Saved profiles")
-                    .font(.subheadline)
-                    .foregroundStyle(Color.white.opacity(0.75))
-                Text(model.displayName)
-                    .font(.caption)
-                    .foregroundStyle(Color.white.opacity(0.65))
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("SWITCHGO / V0.3").font(.caption.weight(.bold)).tracking(2)
+                        .foregroundStyle(theme.accent)
+                    Text(model.displayName).font(.title3.weight(.semibold)).foregroundStyle(Color.white)
+                }
+                Spacer()
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.title.weight(.semibold)).foregroundStyle(theme.accent)
             }
-            Spacer(minLength: 8)
-            Image(systemName: "arrow.left.arrow.right")
-                .font(.system(size: 42, weight: .semibold))
-                .foregroundStyle(mint)
-                .frame(width: 78, height: 78)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
-                .accessibilityHidden(true)
+            HStack(spacing: 20) {
+                stat("Profiles", model.uiContainers.count)
+                stat("Favourites", favoritesCount)
+                stat("Folders", folders.count)
+            }
         }
-        .foregroundStyle(Color.white)
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(colors: [
-                Color(red: 0.05, green: 0.13, blue: 0.17),
-                Color(red: 0.05, green: 0.26, blue: 0.23)
-            ], startPoint: .topLeading, endPoint: .bottomTrailing),
-            in: RoundedRectangle(cornerRadius: 24)
-        )
+        .background(LinearGradient(colors: [Color(red: 0.05, green: 0.10, blue: 0.15), theme.gradientEnd],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 24))
     }
-
+    private func stat(_ title: String, _ count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(String(count)).font(.system(.title2, design: .rounded).weight(.bold)).monospacedDigit()
+                .foregroundStyle(Color.white)
+            Text(title).font(.caption).foregroundStyle(Color.white.opacity(0.75))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    @ViewBuilder
+    private var recentCard: some View {
+        if let container = lastUsed, let date = record(container).lastLaunch {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("LAST LAUNCH REQUEST").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(displayName(container)).font(.headline).lineLimit(1)
+                    Text(date, style: .relative).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    Task { await launch(container) }
+                } label: { Label("Open", systemImage: "play.fill") }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canLaunch(container))
+            }
+            .padding(14)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
     private var accountSearch: some View {
         HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("Search accounts", text: $query)
-                .autocorrectionDisabled(true)
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search accounts", text: $query).autocorrectionDisabled(true)
             if !query.isEmpty {
-                Button {
-                    query = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear account search")
+                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).accessibilityLabel("Clear search")
             }
         }
-        .padding(13)
+        .padding(12)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
     }
-
-    private var accountToolbar: some View {
-        HStack {
-            Text("Accounts")
-                .font(.headline)
-            Spacer()
-            if !creating {
-                Button {
-                    creating = true
-                } label: {
-                    Label("Add account", systemImage: "plus.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .disabled(!canCreate || launching)
+    private var filters: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Filter accounts", selection: $filter) {
+                ForEach(GOSwitchFilter.allCases, id: \.self) { value in Text(value.rawValue).tag(value) }
             }
+            .pickerStyle(.segmented)
+            HStack {
+                Menu {
+                    Button("All folders") { folderFilter = "" }
+                    ForEach(folders, id: \.self) { value in Button(value) { folderFilter = value } }
+                } label: {
+                    Label(folderFilter.isEmpty || !folders.contains(folderFilter) ? "All folders" : folderFilter,
+                          systemImage: "folder")
+                }
+                Spacer()
+                Text("\(visibleProfiles.count) shown").font(.caption).foregroundStyle(.secondary)
+            }
+            .font(.subheadline)
         }
     }
-
+    private var accountToolbar: some View {
+        HStack {
+            Text("Accounts").font(.headline)
+            Spacer()
+            Button { showTools = true } label: { Image(systemName: "gearshape") }
+                .buttonStyle(.bordered).accessibilityLabel("Account manager settings")
+            Button { creating = true } label: { Label("Add", systemImage: "plus.circle.fill") }
+                .buttonStyle(.borderedProminent).disabled(!canCreate || launching || creating)
+        }
+    }
     @ViewBuilder
     private var createAccountForm: some View {
         if creating {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("New account")
-                    .font(.headline)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("New account").font(.headline)
                 TextField("Account nickname", text: $newName)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { createProfile() }
+                    .textFieldStyle(.roundedBorder).onSubmit { createProfile() }
                 HStack {
-                    Button("Cancel") {
-                        newName = ""
-                        creating = false
-                    }
-                    .buttonStyle(.bordered)
+                    Button("Cancel") { newName = ""; creating = false }.buttonStyle(.bordered)
                     Spacer()
                     Button("Create profile") {
                         createProfile()
+                        filter = .all
+                        folderFilter = ""
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!canCreate || launching || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                Text("Sign in normally the first time you open a new profile.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("Open the new profile and sign in normally.").font(.caption).foregroundStyle(.secondary)
             }
-            .padding(16)
+            .padding(14)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
         }
     }
-
     @ViewBuilder
     private var accountList: some View {
         if visibleProfiles.isEmpty {
             Text(model.uiContainers.isEmpty ? "Create your first account profile." : "No matching accounts.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(24)
+                .font(.subheadline).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center).padding(20)
         }
         LazyVStack(spacing: 8) {
             ForEach(visibleProfiles, id: \.folderName) { container in
-                Button {
-                    Task { await launch(container) }
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 44, height: 44)
-                            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(container.name)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(model.uiSelectedContainer?.folderName == container.folderName ? "Selected profile" : "Saved profile")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 4)
-                        Label("Launch", systemImage: "play.fill")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 9)
-                            .foregroundStyle(Color.accentColor)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Launch \(container.name)")
-                .disabled(launching || model.isAppRunning || model.isSigningInProgress ||
-                          model.uiIsLocked || model.uiIsHidden ||
-                          model.appInfo.isLocked || model.appInfo.isHidden ||
-                          (container.storageBookMark != nil && container.resolvedContainerURL == nil))
+                GOSwitchAccountRow(name: displayName(container), record: record(container),
+                                   selected: model.uiSelectedContainer?.folderName == container.folderName,
+                                   accent: theme.accent, disabled: !canLaunch(container),
+                                   onLaunch: { Task { await launch(container) } },
+                                   onFavorite: { toggleFavorite(container) },
+                                   onEdit: { edit(container) })
             }
+        }
+    }
+    private var managerContent: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            dashboard
+            recentCard
+            accountSearch
+            filters
+            accountToolbar
+            createAccountForm
+            accountList
+            if model.uiContainers.count >= SharedModel.keychainAccessGroupCount {
+                Text("Profile capacity reached.").font(.footnote).foregroundStyle(.secondary)
+            }
+            Text("Tap an avatar or hold a row to edit. Trainer details are manual; the game controls when sign-in is required.")
+                .font(.footnote).foregroundStyle(.secondary).padding(.bottom, 16)
+        }
+    }
+    private var lockedContent: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "lock.shield").font(.system(size: 38)).foregroundStyle(Color.accentColor)
+            Text("Account manager locked").font(.headline)
+            Text("Unlock using Face ID, Touch ID or your device passcode.")
+                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button { Task { await unlock() } } label: {
+                Label("Unlock", systemImage: "faceid")
+            }
+            .buttonStyle(.borderedProminent).disabled(authenticating)
+        }
+        .frame(maxWidth: .infinity).padding(24)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+    }
+    @ViewBuilder
+    private var content: some View {
+        if !guestUnlocked {
+            Label("This guest is locked. Manage it in Guest apps.", systemImage: "lock.fill")
+                .font(.subheadline).foregroundStyle(.secondary)
+        } else if lockEnabled && !unlocked {
+            lockedContent
+        } else {
+            managerContent
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if model.uiIsLocked || model.uiIsHidden || model.appInfo.isLocked || model.appInfo.isHidden {
-                Label("This guest is locked. Manage it in Guest apps.", systemImage: "lock.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                dashboard
-                accountSearch
-                accountToolbar
-                createAccountForm
-                accountList
-                if model.uiContainers.count >= SharedModel.keychainAccessGroupCount {
-                    Label("Profile capacity reached.", systemImage: "info.circle")
-                        .font(.footnote)
+        content
+            .sheet(item: $editing) { target in
+                GOSwitchEditorView(target: target, folders: folders) { item in
+                    if managerAvailable && model.uiContainers.contains(where: { $0.folderName == target.id }) {
+                        library.save(item, id: target.id)
+                    }
+                }
+            }
+            .sheet(isPresented: $showTools) { toolsSheet }
+            .alert("switchGO", isPresented: $showError) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(errorMessage) }
+            .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .json,
+                          defaultFilename: "switchGO-metadata") { result in
+                if case .failure(let error) = result { fail(error.localizedDescription) }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+                receiveBackup(result)
+            }
+            .confirmationDialog("Restore metadata?", isPresented: $confirmRestore, titleVisibility: .visible) {
+                Button("Restore matching profiles") { restoreBackup() }
+                Button("Cancel", role: .cancel) { pendingBackup = nil }
+            } message: {
+                Text("This replaces metadata for matching existing profiles only. No game data, login sessions or profiles will be created or removed.")
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .background && lockEnabled {
+                    unlocked = false
+                    editing = nil
+                    showTools = false
+                    pendingBackup = nil
+                    confirmRestore = false
+                    storage = []
+                }
+            }
+    }
+
+    private var toolsSheet: some View {
+        NavigationView {
+            Form {
+                Section("Appearance") {
+                    Picker("Theme", selection: $themeName) {
+                        ForEach(GOSwitchTheme.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) }
+                    }
+                }
+                Section {
+                    Button {
+                        Task { await changeLock() }
+                    } label: {
+                        Label(lockEnabled ? "Disable manager lock" : "Enable manager lock", systemImage: "faceid")
+                    }
+                    .disabled(authenticating)
+                    if lockEnabled {
+                        Button("Lock now") {
+                            unlocked = false
+                            showTools = false
+                        }
+                    }
+                } header: { Text("Privacy") } footer: {
+                    Text("Protects this manager screen only. Original LiveContainer guest controls and metadata files are not protected by this setting. Use the original guest lock for guest access.")
+                }
+                Section {
+                    Button(calculatingStorage ? "Calculating…" : "Calculate profile storage") { calculateStorage() }
+                        .disabled(calculatingStorage)
+                    ForEach(storage) { row in
+                        HStack {
+                            Text(row.name).lineLimit(1)
+                            Spacer()
+                            Text(row.bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Unavailable")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if !storage.isEmpty {
+                        Text("Measured total: " + ByteCountFormatter.string(fromByteCount: storage.compactMap { $0.bytes }.reduce(0, +), countStyle: .file))
+                            .font(.footnote)
+                    }
+                } header: { Text("Storage") } footer: {
+                    Text("Approximate logical file sizes, excluding the shared game installation, external or inaccessible folders and symbolic links. No files are modified.")
+                }
+                Section {
+                    Button { prepareBackup() } label: { Label("Export metadata", systemImage: "square.and.arrow.up") }
+                    Button {
+                        showTools = false
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 400_000_000)
+                            if managerAvailable { importing = true }
+                        }
+                    } label: { Label("Restore metadata", systemImage: "square.and.arrow.down") }
+                } header: { Text("Backup") } footer: {
+                    Text("JSON backup of editable profile details and favourites, matched by existing container ID. No passwords, tokens, Keychain or game data. Notes and names are not encrypted in the exported file.")
+                }
+                Section("About") {
+                    Text("switchGO v0.3")
+                    Text("Built on LiveContainer")
                         .foregroundStyle(.secondary)
                 }
-                Text("Profiles retain their own application data. The game controls when a new sign-in is required.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.bottom, 16)
+            }
+            .navigationTitle("Manager settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showTools = false }
+                }
             }
         }
-        .alert("switchGO", isPresented: $showError) {
-            Button("OK", role: .cancel) { }
-        } message: {
-            Text(errorMessage)
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private func toggleFavorite(_ container: LCContainer) {
+        guard managerAvailable else { return }
+        var item = record(container)
+        item.favorite.toggle()
+        library.save(item, id: container.folderName)
+    }
+    private func edit(_ container: LCContainer) {
+        guard managerAvailable else { return }
+        editing = GOSwitchEditorTarget(id: container.folderName, originalName: container.name, record: record(container))
+    }
+
+    @MainActor
+    private func authenticate(reason: String) async -> Bool {
+        guard !authenticating else { return false }
+        authenticating = true
+        defer { authenticating = false }
+        let context = LAContext()
+        var policyError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
+            fail("Set a device passcode before enabling or unlocking the manager lock.")
+            return false
         }
+        do {
+            return try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+        } catch {
+            // Cancellation leaves the manager locked.
+            return false
+        }
+    }
+    @MainActor
+    private func unlock() async {
+        if await authenticate(reason: "Unlock switchGO account manager"), guestUnlocked { unlocked = true }
+    }
+    @MainActor
+    private func changeLock() async {
+        guard managerAvailable else { return }
+        if await authenticate(reason: lockEnabled ? "Disable switchGO manager lock" : "Enable switchGO manager lock") {
+            lockEnabled.toggle()
+            unlocked = true
+            showTools = false
+        }
+    }
+
+    @MainActor
+    private func prepareBackup() {
+        guard managerAvailable else { return }
+        let ids = Set(model.uiContainers.map { $0.folderName })
+        let backup = GOSwitchBackup(schema: 1, guest: library.scope, exportedAt: Date(),
+                                    profiles: library.records.filter { ids.contains($0.key) })
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            exportDocument = GOSwitchDocument(data: try encoder.encode(backup))
+            showTools = false
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                if managerAvailable { exporting = true }
+            }
+        } catch { fail(error.localizedDescription) }
+    }
+
+    @MainActor
+    private func receiveBackup(_ result: Result<URL, Error>) {
+        guard managerAvailable else { return }
+        do {
+            let url = try result.get()
+            let started = url.startAccessingSecurityScopedResource()
+            defer { if started { url.stopAccessingSecurityScopedResource() } }
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size > 0 && size <= 2_000_000 else {
+                fail("Choose a switchGO metadata JSON file under 2 MB.")
+                return
+            }
+            let data = try Data(contentsOf: url)
+            guard data.count <= 2_000_000 else { fail("Backup is too large."); return }
+            let backup = try JSONDecoder().decode(GOSwitchBackup.self, from: data)
+            guard backup.schema == 1, backup.guest == library.scope else {
+                fail("This backup belongs to a different guest installation or schema.")
+                return
+            }
+            let ids = Set(model.uiContainers.map { $0.folderName })
+            guard !ids.intersection(backup.profiles.keys).isEmpty else {
+                fail("No existing profile IDs match this backup.")
+                return
+            }
+            pendingBackup = backup
+            confirmRestore = true
+        } catch { fail(error.localizedDescription) }
+    }
+
+    private func restoreBackup() {
+        guard managerAvailable, let backup = pendingBackup else { return }
+        let count = library.merge(backup.profiles, allowed: Set(model.uiContainers.map { $0.folderName }))
+        pendingBackup = nil
+        fail("Restored metadata for \(count) existing profile(s).")
+    }
+
+    @MainActor
+    private func calculateStorage() {
+        guard managerAvailable, !calculatingStorage else { return }
+        calculatingStorage = true
+        let items: [(String, String, URL?)] = model.uiContainers.map { container in
+            let available = container.storageBookMark == nil && !container.isShared && !model.isAppRunning
+            return (container.folderName, displayName(container), available ? container.containerURL : nil)
+        }
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                items.map { (id, name, url) in
+                    GOSwitchStorageRow(id: id, name: name, bytes: url.flatMap { Self.measure($0) })
+                }
+            }.value
+            if managerAvailable { storage = result }
+            calculatingStorage = false
+        }
+    }
+    nonisolated private static func measure(_ root: URL) -> Int64? {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let rootInfo = try? root.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
+              rootInfo.isSymbolicLink != true, rootInfo.isDirectory == true else { return nil }
+        var inaccessible = false
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+            options: [], errorHandler: { _, _ in inaccessible = true; return true }) else { return nil }
+        var bytes: Int64 = 0
+        for case let url as URL in files {
+            guard let info = try? url.resourceValues(forKeys: keys) else { inaccessible = true; continue }
+            if info.isSymbolicLink == true { files.skipDescendants(); continue }
+            if info.isRegularFile == true { bytes += Int64(info.fileSize ?? 0) }
+        }
+        return inaccessible ? nil : bytes
     }
 
     @MainActor
     private func createProfile() {
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canCreate, !launching, !name.isEmpty else { return }
+        guard managerAvailable, canCreate, !launching, !name.isEmpty else { return }
         guard !model.uiContainers.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
             fail("An account already uses this nickname.")
             return
@@ -1587,11 +2139,18 @@ private struct GOSwitchProfilesView: View {
               !model.appInfo.isLocked, !model.appInfo.isHidden,
               model.uiContainers.contains(where: { $0.folderName == container.folderName }),
               container.storageBookMark == nil || container.resolvedContainerURL != nil else { return }
+        guard managerAvailable else { return }
         launching = true
         defer { launching = false }
+        // The host may exit while launching a guest. Persist the request first.
+        let previous = library.record(for: container.folderName)
+        var next = previous
+        next.lastLaunch = Date()
+        library.save(next, id: container.folderName)
         do {
             try await model.runApp(multitask: false, containerFolderName: container.folderName)
         } catch {
+            library.save(previous, id: container.folderName)
             fail(error.localizedDescription)
         }
     }
@@ -1600,4 +2159,5 @@ private struct GOSwitchProfilesView: View {
         errorMessage = message
         showError = true
     }
+
 }
