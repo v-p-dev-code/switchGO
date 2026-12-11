@@ -24,3 +24,6 @@ Built from the successful v0.2 corrective build (9c77ae2).
 
 ## Limits
 Launch recency records a launch request, not confirmation of successful game authentication. Categories are derived from profile assignments; empty folders are not separately stored. Backup restore requires existing profile IDs. Manager locking is UI access control, not encrypted metadata or a lock on the entire LiveContainer host. Bulk onboarding and automated authentication are deferred. Device and compilation testing required; the v0.2 branch remains available.
+
+## Versioned releases
+Normal builds produce workflow artifacts rather than publishing a release. After testing the IPA on a phone, run Xcode - Build on the go-switch-v0.3 branch and select the optional draft switchGO v0.3 release input. This prepares a versioned draft release with the standalone IPA and this changelog, without publishing it. Leave the input off during development builds. Review the draft before publication.

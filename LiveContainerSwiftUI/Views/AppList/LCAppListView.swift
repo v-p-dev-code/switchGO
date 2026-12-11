@@ -1996,9 +1996,14 @@ private struct GOSwitchProfilesView: View {
     @MainActor
     private func prepareBackup() {
         guard managerAvailable else { return }
-        let ids = Set(model.uiContainers.map { $0.folderName })
+        var profiles: [String: GOSwitchRecord] = [:]
+        for container in model.uiContainers {
+            var entry = record(container)
+            if entry.nickname.isEmpty { entry.nickname = container.name }
+            profiles[container.folderName] = entry.cleaned()
+        }
         let backup = GOSwitchBackup(schema: 1, guest: library.scope, exportedAt: Date(),
-                                    profiles: library.records.filter { ids.contains($0.key) })
+                                    profiles: profiles)
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
