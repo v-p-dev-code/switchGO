@@ -134,6 +134,25 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 LazyVStack {
                     ForEach(filteredApps, id: \.self) { app in
                         LCAppBanner(appModel: app, delegate: self)
+                        if !app.uiIsHidden && !app.uiIsLocked &&
+                            (app.bundleIdentifier.localizedCaseInsensitiveContains("pokemongo") ||
+                             app.displayName.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).localizedCaseInsensitiveContains("pokemon go")) {
+                            NavigationLink {
+                                GOSwitchProfilesView(model: app)
+                            } label: {
+                                HStack {
+                                    Image(systemName: "person.2.fill")
+                                    Text("GO Switch")
+                                        .fontWeight(.semibold)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                }
+                                .padding(12)
+                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                     .transition(.scale)
                 }
@@ -1231,4 +1250,167 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
 extension View {
     func apply<V: View>(@ViewBuilder _ block: (Self) -> V) -> V { block(self) }
+}
+
+
+// GO Switch: a profile screen integrated into the LiveContainer host.
+// All guest authentication continues through the guest application's normal UI.
+private struct GOSwitchProfilesView: View {
+    @ObservedObject var model: LCAppModel
+    @EnvironmentObject private var sharedModel: SharedModel
+    @State private var query = ""
+    @State private var newName = ""
+    @State private var creating = false
+    @State private var launching = false
+    @State private var errorMessage = ""
+    @State private var showError = false
+
+    private var visibleProfiles: [LCContainer] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.uiContainers.filter {
+            search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
+        }
+    }
+
+    private var canCreate: Bool {
+        !model.uiIsLocked && !model.uiIsHidden &&
+        !model.isAppRunning && !model.isSigningInProgress &&
+        sharedModel.multiLCStatus != 2 &&
+        model.uiContainers.count < SharedModel.keychainAccessGroupCount
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Search accounts", text: $query)
+                Text("\(model.uiContainers.count) saved profiles")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Accounts") {
+                if visibleProfiles.isEmpty {
+                    Text(model.uiContainers.isEmpty ? "No profiles yet." : "No matching profiles.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(visibleProfiles, id: \.folderName) { container in
+                    Button {
+                        Task { await launch(container) }
+                    } label: {
+                        HStack {
+                            Image(systemName: "person.crop.circle")
+                                .font(.title2)
+                            Text(container.name)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "play.fill")
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .disabled(launching || model.isAppRunning || model.isSigningInProgress ||
+                              model.uiIsLocked || model.uiIsHidden ||
+                              (container.storageBookMark != nil && container.resolvedContainerURL == nil))
+                }
+            }
+            Section {
+                if creating {
+                    TextField("Account nickname", text: $newName)
+                        .onSubmit { createProfile() }
+                    Button("Create profile") {
+                        createProfile()
+                    }
+                    .disabled(!canCreate || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Cancel", role: .cancel) {
+                        newName = ""
+                        creating = false
+                    }
+                } else {
+                    Button {
+                        creating = true
+                    } label: {
+                        Label("Add account", systemImage: "plus.circle")
+                    }
+                    .disabled(!canCreate || launching)
+                }
+            } footer: {
+                Text("Create a profile, then tap it to sign in normally. Later, tap the same profile to reopen its saved session. Session availability is managed by the game.")
+            }
+        }
+        .navigationTitle("GO Switch")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("GO Switch", isPresented: $showError) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(errorMessage)
+        }
+    }
+
+    @MainActor
+    private func createProfile() {
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canCreate, !launching, !name.isEmpty else { return }
+        guard !model.uiContainers.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
+            fail("An account already uses this nickname.")
+            return
+        }
+        guard let appIdentifier = model.appInfo.bundleIdentifier() else {
+            fail("Unable to identify this guest application.")
+            return
+        }
+        // Follow the upstream LCAppSettingsView.createFolder allocation and
+        // container metadata format. Allocate before touching the filesystem.
+        let usedGroups = Set(model.uiContainers.map { $0.keychainGroupId })
+        guard let group = (0..<SharedModel.keychainAccessGroupCount).first(where: { !usedGroups.contains($0) }) else {
+            fail("No additional container slots are available.")
+            return
+        }
+        let folder = UUID().uuidString
+        let container = LCContainer(folderName: folder, name: name, isShared: model.uiIsShared)
+        let destination = container.containerURL
+        do {
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        } catch {
+            fail(error.localizedDescription)
+            return
+        }
+        container.makeLCContainerInfoPlist(appIdentifier: appIdentifier, keychainGroupId: group)
+        container.reloadInfoPlist()
+        guard container.keychainGroupId == group, container.appIdentifier == appIdentifier else {
+            // This is a newly allocated directory, never an existing user profile.
+            try? FileManager.default.removeItem(at: destination)
+            fail("The new container metadata could not be saved.")
+            return
+        }
+        sharedModel.appDataFolderNames.append(folder)
+        model.uiContainers.append(container)
+        if model.uiSelectedContainer == nil {
+            model.uiSelectedContainer = container
+        }
+        if model.uiDefaultDataFolder == nil {
+            model.uiDefaultDataFolder = folder
+            model.appInfo.dataUUID = folder
+        }
+        model.appInfo.containers = model.uiContainers
+        newName = ""
+        query = ""
+        creating = false
+    }
+
+    @MainActor
+    private func launch(_ container: LCContainer) async {
+        guard !launching, !model.isAppRunning, !model.isSigningInProgress,
+              !model.uiIsLocked, !model.uiIsHidden,
+              model.uiContainers.contains(where: { $0.folderName == container.folderName }) else { return }
+        launching = true
+        defer { launching = false }
+        do {
+            try await model.runApp(multitask: false, containerFolderName: container.folderName)
+        } catch {
+            fail(error.localizedDescription)
+        }
+    }
+
+    private func fail(_ message: String) {
+        errorMessage = message
+        showError = true
+    }
 }
